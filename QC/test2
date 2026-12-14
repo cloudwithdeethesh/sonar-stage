@@ -1,0 +1,1284 @@
+"""SonarQube Report Evaluator — AI-powered analysis of SonarQube findings.
+
+Reads SonarQube analysis report, evaluates violations using EricAI LLM,
+generates inline code fix recommendations, and commits them as an MR
+authored by "Sonar Evaluator".
+
+Usage:
+    python3 QC/sonar_evaluator.py
+
+Environment variables:
+    ERICAI_TOKEN          - EricAI access token
+    ERICAI_MODEL_CODE     - Code-specialized model (default: Qwen3-Coder-480B)
+    SONAR_HOST_URL        - SonarQube server URL
+    SONAR_TOKEN           - SonarQube access token
+    SONAR_PROJECT_KEY     - SonarQube project key
+    KIRO_GITLAB_TOKEN     - GitLab PAT (api + write_repository)
+    CI_PROJECT_ID         - GitLab project ID
+    CI_MERGE_REQUEST_IID  - MR IID (if in MR context)
+    CI_COMMIT_REF_NAME    - Branch name
+    CI_COMMIT_SHA         - Current commit SHA
+"""
+
+import os
+import sys
+import json
+import ssl
+import time
+import subprocess
+import urllib.request
+import urllib.error
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+ERICAI_BASE_URL = os.environ.get("ERICAI_BASE_URL", "https://ray.sero.gic.ericsson.se/backend/v1")
+ERICAI_TOKEN = os.environ.get("ERICAI_TOKEN", "")
+# SONAR_EVAL_MODEL (CI variable) wins, then ERICAI_MODEL_CODE, then the default coding model.
+ERICAI_MODEL = (os.environ.get("SONAR_EVAL_MODEL", "").strip()
+                or os.environ.get("ERICAI_MODEL_CODE", "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8"))
+
+SONAR_HOST = os.environ.get("SONAR_HOST_URL", "")
+# Branch-scoped token first (our Sonar working branch), then the shared token.
+# Mirrors the CI contract: ${ASCIQ_SONAR_TOKEN:-${SONAR_TOKEN}}.
+SONAR_TOKEN = os.environ.get("ASCIQ_SONAR_TOKEN", "") or os.environ.get("SONAR_TOKEN", "")
+# A PROJECT_ANALYSIS_TOKEN can submit scans + read issues, but CANNOT read
+# measures/component or hotspots/search (needs browse/user permission). When a
+# read-capable token is provided, use it for GET read endpoints; else fall back
+# to the analysis token (reads that require browse will 403 and degrade cleanly).
+SONAR_READ_TOKEN = os.environ.get("ASCIQ_SONAR_READ_TOKEN", "") or SONAR_TOKEN
+SONAR_PROJECT_KEY = os.environ.get("SONAR_PROJECT_KEY", "sonar_remediation")
+
+GITLAB_URL = os.environ.get("CI_SERVER_URL", "https://gitlab.rosetta.ericssondevops.com")
+# This repo uses a dedicated bot token; keep KIRO_GITLAB_TOKEN as a fallback for reuse.
+GITLAB_TOKEN = os.environ.get("ASCIQ_GITLAB_TOKEN", "") or os.environ.get("KIRO_GITLAB_TOKEN", "")
+PROJECT_ID = os.environ.get("CI_PROJECT_ID", "")
+MR_IID = os.environ.get("CI_MERGE_REQUEST_IID", "")
+COMMIT_SHA = os.environ.get("CI_COMMIT_SHA", "")
+BRANCH_NAME = os.environ.get("CI_COMMIT_REF_NAME", "")
+
+SONAR_EVALUATOR_NAME = os.environ.get("SONAR_EVALUATOR_NAME", "ASCIQ Sonar Recommender")
+SONAR_EVALUATOR_EMAIL = os.environ.get("SONAR_EVALUATOR_EMAIL", "asciq.sonar.recommender@ericsson.com")
+
+# --- Run modes (observe-first, non-destructive by default) -------------------
+# DRY_RUN: never posts to GitLab, never commits/pushes; writes recommendations to
+#   the audit JSON only. Default ON unless explicitly disabled in a trusted run.
+# OFFLINE_FIXTURES_DIR: when set, read findings from captured JSON fixtures instead
+#   of calling the SonarQube API (local development against knowledge/sonar_fixtures).
+# AUTO_FIX: when truthy, allow apply_fix_to_file + commit (push). Default OFF.
+DRY_RUN = os.environ.get("ASCIQ_DRY_RUN", "1").strip() not in ("0", "false", "no", "")
+OFFLINE_FIXTURES_DIR = os.environ.get("ASCIQ_OFFLINE_FIXTURES_DIR", "").strip()
+AUTO_FIX = os.environ.get("ASCIQ_AUTO_FIX", "").strip() in ("1", "true", "yes")
+REPORT_PATH = os.environ.get("ASCIQ_REPORT_PATH", "sonar-recommendation-report.json")
+# LLM time limits: per-call timeout and a total wall-clock budget for all EricAI
+# calls in one run. When the budget is spent, remaining batches are skipped and
+# the run still writes its report (partial) instead of hitting the CI job timeout.
+LLM_TIMEOUT_SEC = int(os.environ.get("ASCIQ_LLM_TIMEOUT_SEC", "120"))
+LLM_BUDGET_SEC = int(os.environ.get("ASCIQ_LLM_BUDGET_SEC", "600"))
+# Circuit breaker: stop calling EricAI after this many failed calls in a row
+# (service down / model not loaded) instead of burning the whole budget.
+LLM_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ASCIQ_LLM_MAX_CONSECUTIVE_FAILURES", "2"))
+# Retry (EricAI guidance: 429 and 5xx are transient). One retry by default, short backoff so the
+# whole run stays inside LLM_BUDGET_SEC; the breaker counts a call as failed only after retries.
+LLM_RETRIES = int(os.environ.get("ASCIQ_LLM_RETRIES", "1"))
+LLM_RETRY_BACKOFF_SEC = float(os.environ.get("ASCIQ_LLM_RETRY_BACKOFF_SEC", "30"))
+LLM_RETRY_BACKOFF_MAX_SEC = 60.0
+# Pre-flight on model status (GET /models -> deployment_status). EricAI models are "0-elastic":
+# a sleeping model takes minutes to load. Policy for a sleeping/cold model: "warn" (still call)
+# or "skip" (do not call, avoids triggering a load). Disabled/unhealthy/missing always skips.
+PREFLIGHT_ENABLED = os.environ.get("ASCIQ_PREFLIGHT", "1").strip() not in ("0", "false", "no", "")
+PREFLIGHT_COLD_POLICY = os.environ.get("ASCIQ_PREFLIGHT_COLD_POLICY", "warn").strip().lower()
+# Completeness: after the main pass, anything still without a recommendation is re-asked in small batches.
+SWEEP_ROUNDS = int(os.environ.get("ASCIQ_SWEEP_ROUNDS", "2"))
+SWEEP_BATCH_SIZE = int(os.environ.get("ASCIQ_SWEEP_BATCH_SIZE", "5"))
+# Test aid only: cap the number of findings sent to the LLM (0 = no cap). Never set in the real job.
+MAX_FINDINGS = int(os.environ.get("ASCIQ_MAX_FINDINGS", "0") or 0)
+COVERAGE = {"input_total": 0, "answered_total": 0, "missing_after_main_pass": 0,
+            "swept": 0, "final_missing": 0, "final_missing_keys": [], "foreign_answers": 0}
+PREFLIGHT = {"done": False, "ok": True, "model": None, "status": None, "action": "not_run"}
+LLM_STATS = {"calls": 0, "retries": 0, "missing_retried": 0, "unanswered": 0, "failed_calls": 0, "consecutive_failures": 0, "seconds": 0.0,
+             "batches_attempted": 0, "batches_skipped": 0, "budget_exhausted": False,
+             "circuit_open": False}
+
+def _build_ssl_context():
+    """Build a TLS context that VERIFIES certificates by default.
+
+    Resolution order for the trust store (CA bundle):
+      1. ASCIQ_CA_BUNDLE / SONAR_CA_BUNDLE / REQUESTS_CA_BUNDLE env var (explicit path)
+      2. The system default trust store (ssl.create_default_context())
+
+    Verification can be disabled ONLY by explicitly setting
+    ASCIQ_TLS_INSECURE=1 (escape hatch for local debugging). This is logged loudly
+    and must never be set in CI. Replaces the old unconditional ssl.CERT_NONE, which
+    disabled all certificate verification and exposed every call to MITM.
+    """
+    insecure = os.environ.get("ASCIQ_TLS_INSECURE", "").strip() in ("1", "true", "yes")
+    if insecure:
+        print("⚠️  ASCIQ_TLS_INSECURE set — TLS verification DISABLED (debug only, never use in CI)")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    ca_bundle = (
+        os.environ.get("ASCIQ_CA_BUNDLE")
+        or os.environ.get("SONAR_CA_BUNDLE")
+        or os.environ.get("REQUESTS_CA_BUNDLE")
+    )
+    if ca_bundle and os.path.isfile(ca_bundle):
+        print(f"🔒 TLS: verifying with CA bundle {ca_bundle}")
+        return ssl.create_default_context(cafile=ca_bundle)
+
+    # Secure default: system trust store, hostname + cert verification ON.
+    print("🔒 TLS: verifying with system default trust store")
+    return ssl.create_default_context()
+
+
+SSL_CTX = _build_ssl_context()
+
+# Severity thresholds — issues at or above these levels trigger recommendations
+SEVERITY_ORDER = {"BLOCKER": 5, "CRITICAL": 4, "MAJOR": 3, "MINOR": 2, "INFO": 1}
+MIN_SEVERITY = "MINOR"
+
+
+# ============================================================================
+# Offline fixtures (local development / regression corpus)
+# ============================================================================
+def _load_fixture(name):
+    """Load a captured SonarQube JSON fixture from OFFLINE_FIXTURES_DIR.
+
+    Enables running the recommender against real captured findings
+    (knowledge/sonar_fixtures/) with no network / SonarQube access — used for
+    local dry-runs and regression tests. Returns the parsed JSON or None.
+    """
+    if not OFFLINE_FIXTURES_DIR:
+        return None
+    path = os.path.join(OFFLINE_FIXTURES_DIR, name)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        print(f"  ⚠️  fixture not found: {path}")
+        return None
+    except Exception as e:
+        print(f"  ⚠️  fixture load error ({path}): {e}")
+        return None
+
+
+# ============================================================================
+# SonarQube API
+# ============================================================================
+
+
+# Cloudflare in front of SonarQube blocks urllib's default "Python-urllib/x.y"
+# User-Agent (error 1010, HTTP 403) from internal runners. Always send our own.
+USER_AGENT = "sonar-evaluator"
+
+
+def sonar_api(endpoint, params=None):
+    """Call SonarQube API."""
+    url = f"{SONAR_HOST}/api/{endpoint}"
+    if params:
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        url = f"{url}?{query}"
+
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {SONAR_READ_TOKEN}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    })
+    try:
+        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=60)
+        return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        print(f"  SonarQube API error: HTTP {e.code} on {endpoint}")
+        print(f"  Response: {e.read().decode(errors='replace')[:300]}")
+        return None
+    except Exception as e:
+        print(f"  SonarQube API error: {e}")
+        return None
+
+
+def fetch_sonar_issues():
+    """Fetch all issues for the project from SonarQube."""
+    print("📊 Fetching SonarQube issues...")
+    fx = _load_fixture("issues.json")
+    if fx is not None:
+        issues = fx.get("issues", [])
+        print(f"  (offline) loaded {len(issues)} issues from fixture")
+        return issues
+    all_issues = []
+    page = 1
+    page_size = 500
+
+    while True:
+        data = sonar_api("issues/search", {
+            "componentKeys": SONAR_PROJECT_KEY,
+            "statuses": "OPEN,CONFIRMED,REOPENED",
+            "ps": str(page_size),
+            "p": str(page),
+            "additionalFields": "comments,rules"
+        })
+        if not data:
+            break
+
+        issues = data.get("issues", [])
+        all_issues.extend(issues)
+        total = data.get("total", 0)
+        print(f"  Fetched page {page}: {len(issues)} issues (total: {total})")
+
+        if len(all_issues) >= total or not issues:
+            break
+        page += 1
+
+    return all_issues
+
+
+def fetch_sonar_metrics():
+    """Fetch project-level quality metrics."""
+    print("📈 Fetching SonarQube metrics...")
+    data = _load_fixture("measures.json")
+    if data is None:
+        data = sonar_api("measures/component", {
+            "component": SONAR_PROJECT_KEY,
+            "metricKeys": "coverage,duplicated_lines_density,code_smells,bugs,vulnerabilities,security_hotspots,ncloc,sqale_debt_ratio,reliability_rating,security_rating"
+        })
+    if not data:
+        return {}
+
+    metrics = {}
+    for measure in data.get("component", {}).get("measures", []):
+        metrics[measure["metric"]] = measure.get("value", "N/A")
+    return metrics
+
+
+def fetch_sonar_hotspots():
+    """Fetch security hotspots."""
+    print("🔒 Fetching security hotspots...")
+    fx = _load_fixture("hotspots.json")
+    if fx is not None:
+        hs = fx.get("hotspots", [])
+        print(f"  (offline) loaded {len(hs)} hotspots from fixture")
+        return hs
+    data = sonar_api("hotspots/search", {
+        "projectKey": SONAR_PROJECT_KEY,
+        "status": "TO_REVIEW"
+    })
+    if not data:
+        return []
+    return data.get("hotspots", [])
+
+
+def fetch_sonar_duplications():
+    """Fetch duplicated code blocks."""
+    print("📋 Fetching duplications...")
+    data = sonar_api("duplications/show", {
+        "key": SONAR_PROJECT_KEY
+    })
+    if not data:
+        return []
+    return data.get("duplications", [])
+
+
+# ============================================================================
+# EricAI LLM
+# ============================================================================
+
+
+def call_ericai(prompt, code_context=""):
+    """Send prompt to EricAI for analysis."""
+    if not ERICAI_TOKEN:
+        # Degrade gracefully: no token → skip LLM, let the run still fetch findings
+        # and emit the audit report. (Observe-first; never crash the advisory job.)
+        if not getattr(call_ericai, "_warned", False):
+            print("⚠️  ERICAI_TOKEN not set — skipping LLM recommendations (findings still reported).")
+            call_ericai._warned = True
+        return None
+
+    content = prompt
+    if code_context:
+        content = f"{prompt}\n\n```\n{code_context}\n```"
+
+    payload = json.dumps({
+        "model": ERICAI_MODEL,
+        "max_tokens": 4096,
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": content}]
+    }).encode()
+
+    LLM_STATS["calls"] += 1
+    t_start = time.monotonic()
+    attempt = 0
+    try:
+        while True:
+            req = urllib.request.Request(f"{ERICAI_BASE_URL}/chat/completions", data=payload, headers={
+                "Authorization": f"Bearer {ERICAI_TOKEN}",
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+            })
+            t0 = time.monotonic()
+            wait = None  # set when the failure is transient and worth one more try
+            try:
+                resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=LLM_TIMEOUT_SEC)
+                result = json.loads(resp.read())
+                LLM_STATS["consecutive_failures"] = 0
+                print(f"    EricAI call ok in {time.monotonic() - t0:.1f}s")
+                return result["choices"][0]["message"]["content"]
+            except urllib.error.HTTPError as e:
+                print(f"  EricAI API error: HTTP {e.code} after {time.monotonic() - t0:.1f}s")
+                if e.code == 401:
+                    print("  → ERICAI_TOKEN expired. Refresh in CI/CD variables.")
+                elif e.code == 429 or e.code >= 500:
+                    wait = _retry_wait(e)
+            except Exception as e:  # timeouts / connection resets: transient
+                print(f"  EricAI API error after {time.monotonic() - t0:.1f}s: {e}")
+                wait = _retry_wait(None)
+
+            spent = LLM_STATS["seconds"] + (time.monotonic() - t_start)
+            if wait is not None and attempt < LLM_RETRIES and spent + wait < LLM_BUDGET_SEC:
+                attempt += 1
+                LLM_STATS["retries"] += 1
+                print(f"  ↻ transient failure — retry {attempt}/{LLM_RETRIES} in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            LLM_STATS["failed_calls"] += 1
+            LLM_STATS["consecutive_failures"] += 1
+            return None
+    finally:
+        LLM_STATS["seconds"] += time.monotonic() - t_start
+
+
+def _retry_wait(http_error):
+    """Backoff seconds before a retry; honours a numeric Retry-After on 429, capped."""
+    wait = LLM_RETRY_BACKOFF_SEC
+    if http_error is not None:
+        try:
+            ra = float(http_error.headers.get("Retry-After", ""))
+            wait = max(wait, ra)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return min(wait, LLM_RETRY_BACKOFF_MAX_SEC) if wait > 0 else 0.0
+
+
+def _classify_status(status):
+    """Map an EricAI deployment_status value (shape not formally documented) to ok/cold/blocked/unknown."""
+    text = json.dumps(status, default=str, ensure_ascii=False).lower() if status is not None else ""
+    if not text or text in ("null", '""'):
+        return "unknown"
+    if any(w in text for w in ("disabled", "unhealthy", "failed", "error", "⛔", "❌")):
+        return "blocked"
+    # Dashboard vocabulary: "✅ Running", "⏳ Wait for GPU", "😴 Idle", "🔄 updating", "📅" = has a schedule
+    # (NOT a state: a running model can carry it), so 📅 alone must not count as cold.
+    if any(w in text for w in ("sleep", "😴", "wait for gpu", "⏳", "scaled_to_zero", "scaled to zero",
+                               "unloaded", "loading", "🔄", "idle")):
+        return "cold"
+    if any(w in text for w in ("running", "healthy", "ready", "loaded", "✅")):
+        return "ok"
+    return "unknown"
+
+
+def preflight_model_check():
+    """Check the model's deployment status once per run, WITHOUT sending an inference request.
+
+    Fail-open: if the status endpoint is unreachable or its shape is unknown we log what we saw and
+    continue (the retry + breaker protect the run). Returns False only when the LLM leg should be skipped.
+    """
+    if PREFLIGHT["done"]:
+        return PREFLIGHT["ok"]
+    PREFLIGHT["done"] = True
+    PREFLIGHT["model"] = ERICAI_MODEL
+    if not PREFLIGHT_ENABLED or not ERICAI_TOKEN:
+        PREFLIGHT["action"] = "disabled" if not PREFLIGHT_ENABLED else "no_token"
+        return True
+    req = urllib.request.Request(f"{ERICAI_BASE_URL}/models", headers={
+        "Authorization": f"Bearer {ERICAI_TOKEN}", "User-Agent": USER_AGENT})
+    try:
+        data = json.loads(urllib.request.urlopen(req, context=SSL_CTX, timeout=30).read())
+    except Exception as e:
+        print(f"  ℹ️  Model pre-flight unavailable ({type(e).__name__}: {e}) — continuing.")
+        PREFLIGHT["action"] = "unavailable_continue"
+        return True
+    entries = data.get("data", data) if isinstance(data, dict) else data
+    entry = next((m for m in entries if isinstance(m, dict) and m.get("id") == ERICAI_MODEL), None) \
+        if isinstance(entries, list) else None
+    if entry is None:
+        print(f"  ❌ Model pre-flight: '{ERICAI_MODEL}' is not in the EricAI model list — skipping LLM leg.")
+        PREFLIGHT.update(ok=False, status="not_listed", action="skip")
+        return False
+    raw = entry.get("deployment_status")
+    kind = _classify_status(raw)
+    PREFLIGHT["status"] = kind
+    print(f"  ℹ️  Model pre-flight: {ERICAI_MODEL} deployment_status={json.dumps(raw, default=str)[:200]} → {kind}")
+    if kind == "blocked" or (kind == "cold" and PREFLIGHT_COLD_POLICY == "skip"):
+        print("  ⏭️  Model not ready — skipping LLM leg (no inference request sent, no model load triggered).")
+        PREFLIGHT.update(ok=False, action="skip")
+        return False
+    if kind == "cold":
+        print("  ⚠️  Model looks cold/loading — first calls may be slow (retry + breaker active).")
+    PREFLIGHT["action"] = "continue"
+    return True
+
+
+# ============================================================================
+# Source Code Helpers
+# ============================================================================
+
+
+def read_source_file(file_path, start_line=1, end_line=None):
+    """Read source file lines with context."""
+    try:
+        with open(file_path, "r") as f:
+            lines = f.readlines()
+        if end_line is None:
+            end_line = min(start_line + 20, len(lines))
+        start = max(0, start_line - 5)
+        end = min(len(lines), end_line + 5)
+        context_lines = []
+        for i in range(start, end):
+            marker = ">>>" if start_line - 1 <= i <= (end_line or start_line) - 1 else "   "
+            context_lines.append(f"{marker} {i+1:4d} | {lines[i].rstrip()}")
+        return "\n".join(context_lines)
+    except FileNotFoundError:
+        return f"[File not found: {file_path}]"
+    except Exception as e:
+        return f"[Error reading {file_path}: {e}]"
+
+
+def _normalize_ws(s):
+    """Collapse internal whitespace and strip ends — for tolerant line matching."""
+    return " ".join(s.split())
+
+
+def apply_fix_to_file(file_path, line_number, original_line, fixed_line):
+    """Apply a fix to a source file — robust, whitespace-tolerant, multi-line capable.
+
+    Improvements over the original single-line exact-match version (flaw C3):
+      - Exact match first (fast path), then whitespace-normalized fallback so cosmetic
+        spacing differences in the LLM's original_line don't cause a silent skip.
+      - Multi-line support: original_line / fixed_line may contain newlines; the matching
+        block of lines is replaced.
+      - Dry-run mode (env ASCIQ_FIX_DRY_RUN in 1/true/yes): computes the change but writes
+        nothing — returns what WOULD change. Used for safe local testing.
+      - Structured result: returns a dict (applied, reason, ...) instead of a silent bool,
+        so the caller can report WHY a fix was skipped. Truthy-compatible via 'applied'.
+
+    Returns a dict:
+      {"applied": bool, "reason": str, "dry_run": bool, "line": int,
+       "before": str|None, "after": str|None}
+    reason ∈ {applied, dry_run, file_not_found, line_out_of_range, no_match, error, no_fix}
+    """
+    dry_run = os.environ.get("ASCIQ_FIX_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+
+    def result(applied, reason, before=None, after=None):
+        return {"applied": applied, "reason": reason, "dry_run": dry_run,
+                "line": line_number, "before": before, "after": after}
+
+    if fixed_line is None:
+        return result(False, "no_fix")
+
+    try:
+        with open(file_path, "r") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        print(f"  ⏭️  Skipped {file_path}:{line_number} (file_not_found)")
+        return result(False, "file_not_found")
+    except Exception as e:
+        print(f"  ⚠️  Could not read {file_path}:{line_number}: {e}")
+        return result(False, "error")
+
+    # How many source lines does the LLM's original span cover?
+    orig_parts = original_line.split("\n") if original_line else [""]
+    span = max(1, len(orig_parts))
+    idx = line_number - 1
+
+    if idx < 0 or idx + span > len(lines):
+        print(f"  ⏭️  Skipped {file_path}:{line_number} (line_out_of_range)")
+        return result(False, "line_out_of_range")
+
+    target_block = lines[idx:idx + span]
+    target_joined = "".join(target_block)
+
+    # 1) exact match (outer-strip), 2) whitespace-normalized fallback.
+    exact = target_joined.strip() == (original_line or "").strip()
+    normalized = _normalize_ws(target_joined) == _normalize_ws(original_line or "")
+
+    if not (exact or normalized):
+        print(f"  ⏭️  Skipped {file_path}:{line_number} (no_match)")
+        return result(False, "no_match", before=target_joined)
+
+    # Build replacement, preserving a trailing newline on the final line.
+    replacement = fixed_line if fixed_line.endswith("\n") else fixed_line + "\n"
+
+    if dry_run:
+        print(f"  🧪 DRY-RUN would fix {file_path}:{line_number} "
+              f"({'exact' if exact else 'normalized'} match, span={span})")
+        return result(False, "dry_run", before=target_joined, after=replacement)
+
+    new_lines = lines[:idx] + [replacement] + lines[idx + span:]
+    try:
+        with open(file_path, "w") as f:
+            f.writelines(new_lines)
+    except Exception as e:
+        print(f"  ⚠️  Could not write {file_path}:{line_number}: {e}")
+        return result(False, "error", before=target_joined)
+
+    return result(True, "applied", before=target_joined, after=replacement)
+
+
+# ============================================================================
+# Issue Analysis & Recommendation
+# ============================================================================
+
+EVALUATION_PROMPT = """You are a senior software engineer reviewing SonarQube findings.
+For each issue below, provide:
+1. A brief explanation of why this is a problem
+2. The exact code fix (single line or minimal multi-line)
+3. The severity assessment (agree/disagree with SonarQube's rating)
+
+Respond in JSON array format:
+[
+  {
+    "issue_key": "<sonar issue key>",
+    "file": "<file path>",
+    "line": <line number>,
+    "rule": "<sonar rule>",
+    "severity": "<BLOCKER|CRITICAL|MAJOR|MINOR|INFO>",
+    "explanation": "<why this is a problem>",
+    "original_line": "<the current code line>",
+    "fixed_line": "<the corrected code line>",
+    "recommendation": "<human-readable recommendation>"
+  }
+]
+
+If no fix is possible (e.g., architecture issue), set fixed_line to null and provide the recommendation only.
+
+SonarQube Issues:
+"""
+
+HOTSPOT_PROMPT = """You are a security engineer reviewing SonarQube security hotspots.
+For each hotspot, assess whether it is a true vulnerability or a false positive.
+If it's a real issue, provide the fix.
+
+Respond in JSON array format:
+[
+  {
+    "hotspot_key": "<key>",
+    "file": "<file path>",
+    "line": <line number>,
+    "category": "<security category>",
+    "assessment": "<VULNERABLE|SAFE|NEEDS_REVIEW>",
+    "explanation": "<why this is/isn't a vulnerability>",
+    "original_line": "<current code>",
+    "fixed_line": "<fixed code or null>",
+    "recommendation": "<action to take>"
+  }
+]
+
+Security Hotspots:
+"""
+
+DUPLICATION_PROMPT = """You are a software engineer reviewing code duplications found by SonarQube.
+For each duplicated block, suggest how to refactor it (extract function, use shared utility, etc.).
+
+Respond in JSON array format:
+[
+  {
+    "files": ["<file1>", "<file2>"],
+    "lines": "<line range>",
+    "recommendation": "<refactoring suggestion>",
+    "estimated_effort": "<low|medium|high>"
+  }
+]
+
+Duplications:
+"""
+
+
+def _strip_code_fences(text):
+    """Remove leading/trailing markdown code fences (```json ... ```)."""
+    t = text.strip()
+    if t.startswith("```"):
+        # drop first fence line
+        nl = t.find("\n")
+        t = t[nl + 1:] if nl != -1 else t[3:]
+        if t.rstrip().endswith("```"):
+            t = t.rstrip()[:-3]
+    return t.strip()
+
+
+def _extract_first_json_array(text):
+    """Return the first top-level, balanced JSON array substring, or None.
+
+    Uses bracket-depth tracking (string/escape aware) instead of
+    index('[')/rindex(']'), so trailing prose or a second array can't corrupt
+    the slice.
+    """
+    depth = 0
+    start = -1
+    in_str = False
+    esc = False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "]":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start != -1:
+                    return text[start:i + 1]
+    return None
+
+
+def parse_llm_json_array(response):
+    """Tolerantly parse an LLM response expected to be a JSON array of objects.
+
+    Resilience layers (so one bad item never drops the whole batch):
+      1. Strip markdown code fences.
+      2. Whole-array parse.
+      3. If that fails, extract the first balanced [...] array and parse it.
+      4. If that still fails, salvage individual {...} objects one by one.
+    Returns a list (possibly empty). Never raises.
+    """
+    if not response or not response.strip():
+        return []
+
+    cleaned = _strip_code_fences(response)
+
+    # 2. Direct parse
+    for candidate in (cleaned, _extract_first_json_array(cleaned)):
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+            if isinstance(data, dict):
+                return [data]
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+    # 4. Salvage individual objects
+    salvaged = []
+    depth = 0
+    start = -1
+    in_str = False
+    esc = False
+    for i, ch in enumerate(cleaned):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start != -1:
+                    chunk = cleaned[start:i + 1]
+                    try:
+                        obj = json.loads(chunk)
+                        if isinstance(obj, dict):
+                            salvaged.append(obj)
+                    except (ValueError, json.JSONDecodeError):
+                        pass
+                    start = -1
+    return salvaged
+
+
+def categorize_issues(issues):
+    """Group issues by type for batch processing."""
+    bugs = []
+    vulnerabilities = []
+    code_smells = []
+    others = []
+
+    for issue in issues:
+        issue_type = issue.get("type", "CODE_SMELL")
+        severity = issue.get("severity", "MINOR")
+        if SEVERITY_ORDER.get(severity, 0) < SEVERITY_ORDER.get(MIN_SEVERITY, 0):
+            continue
+
+        component = issue.get("component", "")
+        file_path = component.split(":")[-1] if ":" in component else component
+
+        entry = {
+            "key": issue.get("key", ""),
+            "rule": issue.get("rule", ""),
+            "severity": severity,
+            "message": issue.get("message", ""),
+            "file": file_path,
+            "line": issue.get("line", 0),
+            "type": issue_type
+        }
+
+        if issue_type == "BUG":
+            bugs.append(entry)
+        elif issue_type == "VULNERABILITY":
+            vulnerabilities.append(entry)
+        elif issue_type == "CODE_SMELL":
+            code_smells.append(entry)
+        else:
+            others.append(entry)
+
+    return bugs, vulnerabilities, code_smells, others
+
+
+def _llm_budget_spent():
+    """True once the EricAI time budget is spent or the circuit breaker is open."""
+    if LLM_STATS["seconds"] >= LLM_BUDGET_SEC:
+        LLM_STATS["budget_exhausted"] = True
+    if LLM_STATS["consecutive_failures"] >= LLM_MAX_CONSECUTIVE_FAILURES:
+        LLM_STATS["circuit_open"] = True
+    return LLM_STATS["budget_exhausted"] or LLM_STATS["circuit_open"]
+
+
+def _rec_key(rec):
+    """Key a recommendation answers for (issues use issue_key, hotspots use hotspot_key)."""
+    return rec.get("issue_key") or rec.get("hotspot_key") or rec.get("key") or ""
+
+
+def _dedupe_by_key(recs):
+    """Drop repeated answers for the same finding (keep the first); keyless entries are kept."""
+    seen, out = set(), []
+    for r in recs:
+        k = _rec_key(r)
+        if k and k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+def sweep_unanswered(recs, finding_lists):
+    """Whole-run completeness guarantee: every input finding must end up with a recommendation.
+
+    finding_lists = [(entries, prompt), ...]. Compares ALL input keys with ALL answered keys (independent of
+    per-batch bookkeeping), re-asks for what is missing in small batches (up to SWEEP_ROUNDS), and records
+    whatever is still missing in COVERAGE so a gap is visible in the report, never silent.
+    """
+    recs = _dedupe_by_key(recs)
+    input_keys = {e["key"] for entries, _ in finding_lists for e in entries if e.get("key")}
+    answered = {_rec_key(r) for r in recs}
+    COVERAGE["input_total"] = len(input_keys)
+    COVERAGE["foreign_answers"] = len([k for k in answered if k and k not in input_keys])
+    missing = input_keys - answered
+    COVERAGE["missing_after_main_pass"] = len(missing)
+    rounds = 0
+    llm_usable = bool(ERICAI_TOKEN) and PREFLIGHT["ok"]  # no token / model not ready: nothing to re-ask
+    while missing and llm_usable and rounds < SWEEP_ROUNDS and not _llm_budget_spent():
+        rounds += 1
+        print(f"  🔁 Sweep round {rounds}: {len(missing)} finding(s) still without a recommendation...")
+        for entries, prompt in finding_lists:
+            todo = [e for e in entries if e.get("key") in missing]
+            if not todo:
+                continue
+            got = evaluate_issues_with_llm(todo, prompt, batch_size=SWEEP_BATCH_SIZE)
+            COVERAGE["swept"] += len(todo)
+            recs = _dedupe_by_key(recs + [r for r in got if _rec_key(r) in missing])
+        answered = {_rec_key(r) for r in recs}
+        missing = input_keys - answered
+    COVERAGE["answered_total"] = len(input_keys & answered)
+    COVERAGE["final_missing"] = len(missing)
+    COVERAGE["final_missing_keys"] = sorted(missing)[:100]
+    print(f"  ✅ Coverage: {COVERAGE['answered_total']}/{COVERAGE['input_total']} findings have a recommendation"
+          f" ({COVERAGE['final_missing']} missing after {rounds} sweep round(s)).")
+    return recs
+
+
+def evaluate_issues_with_llm(issues, prompt_template, batch_size=15):
+    """Send issues to EricAI for evaluation in batches."""
+    if not issues:
+        return []
+    if not preflight_model_check():
+        LLM_STATS["batches_skipped"] += -(-len(issues) // batch_size)
+        return []
+
+    all_recommendations = []
+    # default 15 findings per call keeps each answer well inside max_tokens
+
+    batches = list(range(0, len(issues), batch_size))
+    for n, i in enumerate(batches):
+        if _llm_budget_spent():
+            skipped = len(batches) - n
+            LLM_STATS["batches_skipped"] += skipped
+            why = (f"{LLM_STATS['consecutive_failures']} EricAI calls failed in a row"
+                   if LLM_STATS["circuit_open"] else f"LLM budget ({LLM_BUDGET_SEC}s) spent")
+            print(f"  ⏱️  {why} — skipping {skipped} remaining batch(es).")
+            break
+        batch = issues[i:i + batch_size]
+        print(f"  Evaluating batch {i // batch_size + 1} ({len(batch)} issues)...")
+
+        # Add source code context for each issue
+        issues_with_context = []
+        for issue in batch:
+            context = read_source_file(issue.get("file", ""), issue.get("line", 1))
+            issues_with_context.append({
+                **issue,
+                "source_context": context
+            })
+
+        issues_json = json.dumps(issues_with_context, indent=2)
+        response = call_ericai(prompt_template + issues_json)
+
+        recommendations = parse_llm_json_array(response) if response else []
+        if not recommendations and response and not _llm_budget_spent():
+            # One retry: remind the model to return valid JSON only.
+            print("  ⚠️  No parseable recommendations; retrying with JSON-only reminder...")
+            retry = call_ericai(
+                prompt_template + issues_json +
+                "\n\nIMPORTANT: Respond with ONLY a valid JSON array. No prose, no markdown."
+            )
+            recommendations = parse_llm_json_array(retry) if retry else []
+            if not recommendations:
+                print(f"  ⚠️  Still unparseable; skipping batch. Preview: {(response or '')[:200]}")
+
+        # Coverage check: the model sometimes answers only part of a batch. Ask once, for the missing
+        # findings only, then record what is still unanswered (never silently dropped).
+        recommendations = _dedupe_by_key(recommendations)
+        if response:
+            answered = {_rec_key(r) for r in recommendations}
+            missing = [c for c in issues_with_context if c.get("key") and c["key"] not in answered]
+            if missing and not _llm_budget_spent():
+                print(f"  ⚠️  {len(missing)} of {len(batch)} findings unanswered; asking again for those only...")
+                LLM_STATS["missing_retried"] += len(missing)
+                extra_resp = call_ericai(
+                    prompt_template + json.dumps(missing, indent=2) +
+                    "\n\nIMPORTANT: Return exactly ONE JSON object per finding above (" + str(len(missing)) +
+                    " in total), each with its key. Respond with ONLY a valid JSON array.")
+                wanted = {c["key"] for c in missing}
+                extra = [r for r in (parse_llm_json_array(extra_resp) if extra_resp else [])
+                         if _rec_key(r) in wanted]
+                recommendations = _dedupe_by_key(recommendations + extra)
+                answered = {_rec_key(r) for r in recommendations}
+                missing = [c for c in missing if c["key"] not in answered]
+            if missing:
+                LLM_STATS["unanswered"] += len(missing)
+                print(f"  ⚠️  {len(missing)} finding(s) still without a recommendation in this batch.")
+
+        all_recommendations.extend(recommendations)
+        LLM_STATS["batches_attempted"] += 1
+
+        time.sleep(1)  # Rate limiting
+
+    return all_recommendations
+
+
+# ============================================================================
+# GitLab Integration
+# ============================================================================
+
+
+def gitlab_api(method, endpoint, data=None):
+    """Call GitLab API."""
+    url = f"{GITLAB_URL}/api/v4/{endpoint}"
+    payload = json.dumps(data).encode() if data else None
+    req = urllib.request.Request(url, data=payload, method=method, headers={
+        "PRIVATE-TOKEN": GITLAB_TOKEN,
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT
+    })
+    try:
+        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=30)
+        return json.loads(resp.read()) if resp.status != 204 else {}
+    except urllib.error.HTTPError as e:
+        print(f"  GitLab API error: HTTP {e.code} on {endpoint}")
+        return None
+    except Exception as e:
+        print(f"  GitLab API error: {e}")
+        return None
+
+
+def post_mr_comment(body):
+    """Post a general comment on the MR."""
+    if not MR_IID or not GITLAB_TOKEN:
+        print(body)
+        return
+    gitlab_api("POST", f"projects/{PROJECT_ID}/merge_requests/{MR_IID}/notes", {"body": body})
+
+
+def post_mr_inline_comment(file_path, line, body):
+    """Post inline discussion on MR diff."""
+    if not MR_IID or not GITLAB_TOKEN:
+        print(f"  [{file_path}:{line}] {body}")
+        return
+    gitlab_api("POST", f"projects/{PROJECT_ID}/merge_requests/{MR_IID}/discussions", {
+        "body": body,
+        "position": {
+            "base_sha": os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", ""),
+            "start_sha": os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", ""),
+            "head_sha": COMMIT_SHA,
+            "position_type": "text",
+            "new_path": file_path,
+            "new_line": line
+        }
+    })
+
+
+def commit_fixes(recommendations):
+    """Apply fixes and commit as Sonar Evaluator."""
+    applied_fixes = []
+    skipped_fixes = []
+    for rec in recommendations:
+        if not rec.get("fixed_line") or not rec.get("file") or not rec.get("line"):
+            continue
+        original = rec.get("original_line", "")
+        fixed = rec["fixed_line"]
+        file_path = rec["file"]
+        line_num = rec["line"]
+
+        fix_result = apply_fix_to_file(file_path, line_num, original, fixed)
+        if fix_result.get("applied"):
+            applied_fixes.append(rec)
+            print(f"  ✅ Fixed: {file_path}:{line_num} [{rec.get('rule', '')}]")
+        else:
+            skipped_fixes.append({**rec, "skip_reason": fix_result.get("reason")})
+            print(f"  ⏭️  Skipped: {file_path}:{line_num} "
+                  f"(reason={fix_result.get('reason')})")
+
+    if not applied_fixes:
+        print("  No fixes applied.")
+        return []
+
+    # Build commit message with violation summary
+    summary_lines = [
+        f"fix: SonarQube violations — {len(applied_fixes)} auto-fixed [skip ci]",
+        "",
+        "Sonar Evaluator applied the following fixes based on EricAI analysis:",
+        ""
+    ]
+
+    # Group by severity
+    by_severity = {}
+    for fix in applied_fixes:
+        sev = fix.get("severity", "UNKNOWN")
+        by_severity.setdefault(sev, []).append(fix)
+
+    for sev in ["BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO"]:
+        fixes = by_severity.get(sev, [])
+        if fixes:
+            summary_lines.append(f"### {sev} ({len(fixes)})")
+            for f in fixes:
+                summary_lines.append(
+                    f"- `{f['file']}:{f['line']}` [{f.get('rule', '')}] — {f.get('recommendation', f.get('explanation', ''))[:120]}"
+                )
+            summary_lines.append("")
+
+    commit_msg = "\n".join(summary_lines)
+
+    # Git commit as Sonar Evaluator
+    try:
+        subprocess.run(["git", "config", "user.email", SONAR_EVALUATOR_EMAIL], check=True)
+        subprocess.run(["git", "config", "user.name", SONAR_EVALUATOR_NAME], check=True)
+
+        changed_files = list(set(f["file"] for f in applied_fixes))
+        subprocess.run(["git", "add"] + changed_files, check=True)
+
+        result = subprocess.run(["git", "diff", "--cached", "--quiet"], capture_output=True)
+        if result.returncode != 0:  # There are staged changes
+            subprocess.run([
+                "git", "commit",
+                "--author", f"{SONAR_EVALUATOR_NAME} <{SONAR_EVALUATOR_EMAIL}>",
+                "-m", commit_msg
+            ], check=True)
+
+            push_url = f"https://oauth2:{GITLAB_TOKEN}@{os.environ.get('CI_SERVER_HOST', '')}/{os.environ.get('CI_PROJECT_PATH', '')}.git"
+            subprocess.run(
+                ["git", "push", push_url, f"HEAD:{BRANCH_NAME}"],
+                check=True, capture_output=True
+            )
+            print(f"  🚀 Committed and pushed {len(applied_fixes)} fixes as '{SONAR_EVALUATOR_NAME}'")
+        else:
+            print("  No changes to commit.")
+    except subprocess.CalledProcessError as e:
+        print(f"  ⚠️  Git commit/push failed: {e}")
+        print(f"  Fixes were applied locally but not committed.")
+
+    return applied_fixes
+
+
+# ============================================================================
+# Report Generation
+# ============================================================================
+
+
+def generate_mr_summary(metrics, bugs_recs, vuln_recs, smell_recs, hotspot_recs,
+                        dup_recs, applied_fixes):
+    """Generate the full MR summary comment."""
+
+    # Metrics table
+    cov = metrics.get("coverage", "N/A")
+    dup = metrics.get("duplicated_lines_density", "N/A")
+    smells = metrics.get("code_smells", "N/A")
+    bugs_count = metrics.get("bugs", "N/A")
+    vulns = metrics.get("vulnerabilities", "N/A")
+    hotspots = metrics.get("security_hotspots", "N/A")
+    debt = metrics.get("sqale_debt_ratio", "N/A")
+
+    summary = f"""## 🔍 SonarQube Analysis — AI Evaluation Report
+
+### Project Metrics
+
+| Metric | Value | Status |
+|---|---|---|
+| Code Coverage | {cov}% | {"✅" if cov != "N/A" and float(cov) >= 80 else "❌"} |
+| Duplicated Lines | {dup}% | {"✅" if dup != "N/A" and float(dup) <= 3 else "⚠️"} |
+| Code Smells | {smells} | {"✅" if smells != "N/A" and int(smells) == 0 else "⚠️"} |
+| Bugs | {bugs_count} | {"✅" if bugs_count != "N/A" and int(bugs_count) == 0 else "❌"} |
+| Vulnerabilities | {vulns} | {"✅" if vulns != "N/A" and int(vulns) == 0 else "❌"} |
+| Security Hotspots | {hotspots} | {"✅" if hotspots != "N/A" and int(hotspots) == 0 else "⚠️"} |
+| Technical Debt Ratio | {debt}% | {"✅" if debt != "N/A" and float(debt) <= 5 else "⚠️"} |
+
+### Violations & Recommendations
+
+| Category | Found | Auto-Fixed | Remaining |
+|---|---|---|---|
+| Bugs | {len(bugs_recs)} | {sum(1 for f in applied_fixes if f.get('type') == 'BUG')} | {len(bugs_recs) - sum(1 for f in applied_fixes if f.get('type') == 'BUG')} |
+| Vulnerabilities | {len(vuln_recs)} | {sum(1 for f in applied_fixes if f.get('type') == 'VULNERABILITY')} | {len(vuln_recs) - sum(1 for f in applied_fixes if f.get('type') == 'VULNERABILITY')} |
+| Code Smells | {len(smell_recs)} | {sum(1 for f in applied_fixes if f.get('type') == 'CODE_SMELL')} | {len(smell_recs) - sum(1 for f in applied_fixes if f.get('type') == 'CODE_SMELL')} |
+| Security Hotspots | {len(hotspot_recs)} | 0 | {len(hotspot_recs)} |
+| Duplications | {len(dup_recs)} | 0 | {len(dup_recs)} |
+
+"""
+
+    # Applied fixes detail
+    if applied_fixes:
+        summary += "### ✅ Auto-Fixed Violations\n\n"
+        for fix in applied_fixes:
+            summary += f"- `{fix['file']}:{fix['line']}` **[{fix.get('severity', '')}]** [{fix.get('rule', '')}] — {fix.get('recommendation', '')[:150]}\n"
+        summary += "\n"
+
+    # Remaining recommendations (not auto-fixed)
+    remaining = [r for r in bugs_recs + vuln_recs + smell_recs
+                 if not r.get("fixed_line") or r.get("key", r.get("issue_key", "")) not in
+                 {f.get("key", f.get("issue_key", "")) for f in applied_fixes}]
+
+    if remaining:
+        summary += "### ⚠️ Manual Review Required\n\n"
+        for rec in remaining[:20]:  # Limit to 20
+            summary += f"- `{rec.get('file', '')}:{rec.get('line', '')}` **[{rec.get('severity', '')}]** [{rec.get('rule', '')}] — {rec.get('recommendation', rec.get('explanation', ''))[:150]}\n"
+        if len(remaining) > 20:
+            summary += f"\n*...and {len(remaining) - 20} more (see inline comments)*\n"
+        summary += "\n"
+
+    # Security hotspot recommendations
+    if hotspot_recs:
+        vulnerable = [h for h in hotspot_recs if h.get("assessment") == "VULNERABLE"]
+        if vulnerable:
+            summary += "### 🔒 Security Hotspots — Confirmed Vulnerabilities\n\n"
+            for h in vulnerable:
+                summary += f"- `{h.get('file', '')}:{h.get('line', '')}` [{h.get('category', '')}] — {h.get('recommendation', '')[:150]}\n"
+            summary += "\n"
+
+    # Duplication recommendations
+    if dup_recs:
+        summary += "### 📋 Duplication — Refactoring Suggestions\n\n"
+        for d in dup_recs[:10]:
+            files = ", ".join(f"`{f}`" for f in d.get("files", []))
+            summary += f"- {files} — {d.get('recommendation', '')[:150]} (effort: {d.get('estimated_effort', 'unknown')})\n"
+        summary += "\n"
+
+    summary += f"\n*Analysis by {SONAR_EVALUATOR_NAME} using EricAI ({ERICAI_MODEL})*"
+    return summary
+
+
+# ============================================================================
+# Main
+# ============================================================================
+
+
+def _write_report(payload):
+    """Emit the structured run audit artifact (ASCIQ_REPORT_PATH)."""
+    try:
+        with open(REPORT_PATH, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        print(f"📄 Wrote recommendation report → {REPORT_PATH}")
+    except Exception as e:
+        print(f"⚠️  Could not write report {REPORT_PATH}: {e}")
+
+
+def main():
+    # Line-buffer stdout so CI logs show progress live (not all at exit).
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:  # noqa: BLE001
+        pass
+    print("=" * 60)
+    print("🔍 ASCIQ Sonar Recommender — AI-Powered Analysis")
+    print(f"   mode: {'OFFLINE-FIXTURES' if OFFLINE_FIXTURES_DIR else 'LIVE-API'} | "
+          f"{'DRY-RUN (no posting/commits)' if DRY_RUN else 'ACTIVE'} | "
+          f"auto-fix: {'ON' if AUTO_FIX else 'OFF'}")
+    print("=" * 60)
+
+    # In offline mode we don't need live Sonar creds; in live mode we do.
+    if not OFFLINE_FIXTURES_DIR and (not SONAR_HOST or not SONAR_TOKEN or not SONAR_PROJECT_KEY):
+        print("ERROR: SONAR_HOST_URL, a Sonar token (ASCIQ_SONAR_TOKEN/SONAR_TOKEN), "
+              "and SONAR_PROJECT_KEY must be set for a live run.")
+        sys.exit(1)
+
+    # 1. Fetch SonarQube data (live API or offline fixtures)
+    issues = fetch_sonar_issues()
+    metrics = fetch_sonar_metrics()
+    hotspots = fetch_sonar_hotspots()
+
+    if MAX_FINDINGS:
+        print(f"  ⚠️  ASCIQ_MAX_FINDINGS={MAX_FINDINGS}: test cap active (never use in the real job).")
+        issues, hotspots = issues[:MAX_FINDINGS], hotspots[:max(1, MAX_FINDINGS // 10)]
+
+    print(f"\n📊 SonarQube Summary:")
+    print(f"  Issues: {len(issues)}")
+    print(f"  Hotspots: {len(hotspots)}")
+    print(f"  Metrics: {json.dumps(metrics, indent=2)}")
+
+    if not issues and not hotspots:
+        print("\n✅ No issues or hotspots found. Clean bill of health!")
+        if not DRY_RUN:
+            post_mr_comment("## 🔍 SonarQube Analysis — ✅ Clean\n\nNo issues, hotspots, or violations found.")
+        _write_report({"project": SONAR_PROJECT_KEY, "clean": True, "metrics": metrics})
+        return 0
+
+    # 2. Categorize issues
+    bugs, vulnerabilities, code_smells, others = categorize_issues(issues)
+    print(f"\n📋 Categorized: {len(bugs)} bugs, {len(vulnerabilities)} vulns, "
+          f"{len(code_smells)} smells, {len(others)} other")
+
+    # 3. Evaluate with LLM
+    print("\n🤖 Evaluating with EricAI...")
+
+    print("\n  --- Bugs ---")
+    bugs_recs = evaluate_issues_with_llm(bugs, EVALUATION_PROMPT)
+
+    print("\n  --- Vulnerabilities ---")
+    vuln_recs = evaluate_issues_with_llm(vulnerabilities, EVALUATION_PROMPT)
+
+    print("\n  --- Code Smells ---")
+    smell_recs = evaluate_issues_with_llm(code_smells, EVALUATION_PROMPT)
+
+    print("\n  --- Security Hotspots ---")
+    hotspot_entries = [{
+        "key": h.get("key", ""),
+        "file": h.get("component", "").split(":")[-1],
+        "line": h.get("line", 0),
+        "category": h.get("securityCategory", ""),
+        "message": h.get("message", ""),
+        "vulnerability_probability": h.get("vulnerabilityProbability", "")
+    } for h in hotspots]
+    hotspot_recs = evaluate_issues_with_llm(hotspot_entries, HOTSPOT_PROMPT) if hotspot_entries else []
+
+    print("\n  --- Duplications ---")
+    dup_recs = []  # Duplications handled via metrics (duplicated_lines_density); no per-issue LLM.
+
+    all_recommendations = bugs_recs + vuln_recs + smell_recs + hotspot_recs
+    all_recommendations = sweep_unanswered(all_recommendations, [
+        (bugs + vulnerabilities + code_smells, EVALUATION_PROMPT),
+        (hotspot_entries, HOTSPOT_PROMPT),
+    ])
+    print(f"\n💡 Total recommendations: {len(all_recommendations)}")
+
+    # 4. Post inline comments (skipped in DRY_RUN)
+    if DRY_RUN:
+        print("\n💬 DRY-RUN: skipping inline comments / MR posting.")
+    else:
+        print("\n💬 Posting inline comments...")
+        for rec in all_recommendations:
+            file_path = rec.get("file", "")
+            line = rec.get("line", 0)
+            severity = rec.get("severity", "UNKNOWN")
+            rule = rec.get("rule", "")
+            explanation = rec.get("explanation", "")
+            recommendation = rec.get("recommendation", "")
+            fixed_line = rec.get("fixed_line")
+
+            body = f"🔍 **{SONAR_EVALUATOR_NAME}** [{severity}] `{rule}`\n\n"
+            body += f"**Issue:** {explanation}\n\n"
+            body += f"**Recommendation:** {recommendation}\n"
+            if fixed_line:
+                body += f"\n**Suggested fix:**\n```suggestion\n{fixed_line}\n```\n"
+
+            if line and line > 0:
+                post_mr_inline_comment(file_path, line, body)
+            else:
+                post_mr_comment(f"**{file_path}** — {body}")
+
+    # 5. Apply auto-fixes and commit (only when explicitly enabled AND not dry-run)
+    applied_fixes = []
+    if AUTO_FIX and not DRY_RUN:
+        print("\n🔧 Applying auto-fixes...")
+        applied_fixes = commit_fixes(all_recommendations)
+    else:
+        print("\n🔧 Auto-fix disabled (observe-first). Recommendations are advisory only.")
+
+    # 6. Post summary (skipped in DRY_RUN)
+    summary = generate_mr_summary(
+        metrics, bugs_recs, vuln_recs, smell_recs, hotspot_recs,
+        dup_recs, applied_fixes
+    )
+    if not DRY_RUN:
+        print("\n📝 Posting summary...")
+        post_mr_comment(summary)
+
+    # 7. Emit structured audit artifact (always)
+    blockers = sum(1 for r in all_recommendations if r.get("severity") in ("BLOCKER", "CRITICAL"))
+    unfixed_blockers = blockers - sum(1 for f in applied_fixes if f.get("severity") in ("BLOCKER", "CRITICAL"))
+    _write_report({
+        "project": SONAR_PROJECT_KEY,
+        "mode": "offline" if OFFLINE_FIXTURES_DIR else "live",
+        "dry_run": DRY_RUN,
+        "auto_fix": AUTO_FIX,
+        "counts": {
+            "bugs": len(bugs), "vulnerabilities": len(vulnerabilities),
+            "code_smells": len(code_smells), "hotspots": len(hotspots),
+            "recommendations": len(all_recommendations), "auto_fixed": len(applied_fixes),
+            "blocking_unfixed": unfixed_blockers,
+        },
+        "metrics": metrics,
+        "llm": {**LLM_STATS, "seconds": round(LLM_STATS["seconds"], 1),
+                "timeout_sec": LLM_TIMEOUT_SEC, "budget_sec": LLM_BUDGET_SEC,
+                "max_consecutive_failures": LLM_MAX_CONSECUTIVE_FAILURES,
+                "retries_allowed": LLM_RETRIES, "model": ERICAI_MODEL, "preflight": PREFLIGHT},
+        "coverage": COVERAGE,
+        "recommendations": all_recommendations,
+        "summary_markdown": summary,
+    })
+
+    print(f"\n{'=' * 60}")
+    print(f"  Total recommendations: {len(all_recommendations)}")
+    print(f"  Auto-fixed: {len(applied_fixes)}")
+    print(f"  Blocking (BLOCKER/CRITICAL unfixed): {unfixed_blockers}")
+    print(f"  EricAI: {LLM_STATS['calls']} calls, {LLM_STATS['failed_calls']} failed, "
+          f"{LLM_STATS['seconds']:.0f}s, batches attempted {LLM_STATS['batches_attempted']}, "
+          f"skipped {LLM_STATS['batches_skipped']}")
+    print(f"{'=' * 60}")
+
+    # Observe-first: in DRY_RUN or auto-fix-off we never block the pipeline.
+    if DRY_RUN or not AUTO_FIX:
+        print("ℹ️  Advisory run — not blocking the pipeline.")
+        return 0
+    if unfixed_blockers > 0:
+        print(f"❌ {unfixed_blockers} BLOCKER/CRITICAL issues remain. Pipeline will fail.")
+        return 1
+    print("✅ No blocking issues remaining.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
